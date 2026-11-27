@@ -1,0 +1,36 @@
+import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from backend.api.routes import router
+
+raw_origins = os.environ.get("CORS_ORIGINS", "*")
+allow_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] or ["*"]
+
+app = FastAPI(
+    title="Data Engineering Agent (de-agent-v2) Gateway",
+    description="Enterprise-grade Stage 1 -> 2 Gate Chain, Graph Analyzer & dbt 1.8+ TDD Synthesizer",
+    version="2.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allow_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router, prefix="/api")
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "HEALTHY",
+        "service": "de-agent-v2-backend",
+        "stage_max": "Stage 2",
+        "stages": [
+            "Stage 1: Pydantic v2 Contract & PII Gate",
+            "Stage 2: Graph, Strategy & dbt Synthesis Gate",
+        ],
+    }

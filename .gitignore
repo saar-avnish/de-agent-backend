@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.duckdb
+*.duckdb.wal
+.env
+target/
+dbt_packages/
+*.egg-info/
