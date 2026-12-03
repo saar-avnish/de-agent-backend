@@ -9,9 +9,35 @@ IDENTIFIER_REGEX = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 class ModelLayer(str, Enum):
+    # Canonical Medallion layers
+    BRONZE = "bronze"
+    SILVER = "silver"
+    GOLD = "gold"
+    PLATINUM = "platinum"
+    # Legacy medallion aliases preserved for backward compatibility
     STAGING = "staging"
     INTERMEDIATE = "intermediate"
     MART = "mart"
+
+
+class KimballType(str, Enum):
+    SOURCE_MIRROR = "source_mirror"
+    STAGING = "staging"
+    INTERMEDIATE = "intermediate"
+    DIMENSION = "dimension"
+    FACT = "fact"
+    BRIDGE = "bridge"
+    AGGREGATE = "aggregate"
+    OBT = "obt"
+
+
+class ColumnRole(str, Enum):
+    PRIMARY_KEY = "primary_key"
+    FOREIGN_KEY = "foreign_key"
+    NATURAL_KEY = "natural_key"
+    MEASURE = "measure"
+    ATTRIBUTE = "attribute"
+    AUDIT_TIMESTAMP = "audit_timestamp"
 
 
 class ScdType(str, Enum):
@@ -20,10 +46,25 @@ class ScdType(str, Enum):
     TYPE_2 = "type_2"
 
 
+LAYER_PREFIX_RULES: Dict[str, tuple[str, ...]] = {
+    "bronze": ("brz_",),
+    "silver": ("stg_", "int_"),
+    "gold": ("dim_", "fct_", "brg_"),
+    "platinum": ("agg_", "obt_"),
+    "staging": ("stg_",),
+    "intermediate": ("int_",),
+    "mart": ("dim_", "fct_"),
+}
+
+
 class ColumnSpec(BaseModel):
     name: str = Field(..., min_length=1, description="Column name")
     data_type: str = Field(default="varchar", description="Data warehouse data type")
     description: Optional[str] = Field(default=None, description="Column documentation")
+    column_role: Optional[ColumnRole] = Field(
+        default=None,
+        description="Kimball semantic role: primary_key, foreign_key, natural_key, measure, attribute, audit_timestamp",
+    )
     is_pii: bool = Field(default=False, description="Whether this column holds personally identifiable information")
     pii_type: Optional[str] = Field(default=None, description="PII category e.g. SSN, EMAIL, PHONE, FINANCIAL, PASSPORT, IP")
     data_tests: List[str] = Field(default_factory=list, description="dbt column data tests (e.g. unique, not_null)")
@@ -64,7 +105,15 @@ class TddFixtureSpec(BaseModel):
 
 class ModelSpec(BaseModel):
     name: str = Field(..., min_length=1, description="Model identifier with mandatory medallion prefix")
-    layer: ModelLayer = Field(..., description="Medallion layer: staging, intermediate, mart")
+    layer: ModelLayer = Field(
+        ...,
+        description="Medallion layer: bronze, silver, gold, platinum (or legacy staging, intermediate, mart)",
+    )
+    sub_layer: Optional[str] = Field(default=None, description="Optional medallion sub-layer classification")
+    kimball_type: Optional[KimballType] = Field(
+        default=None,
+        description="Kimball pattern type: source_mirror, staging, intermediate, dimension, fact, bridge, aggregate, obt",
+    )
     domain: str = Field(..., min_length=1, description="Business domain e.g. sales, finance, marketing")
     estimated_row_count: int = Field(default=0, ge=0, description="Estimated target row count for materialization routing")
     row_count: int = Field(default=0, ge=0, description="Target row count, must be non-negative")
@@ -95,21 +144,19 @@ class ModelSpec(BaseModel):
         layer_str = self.layer.value if isinstance(self.layer, ModelLayer) else str(self.layer).lower()
 
         # Enforce strict Medallion / Kimball naming conventions
-        if layer_str == "staging":
-            if not name.startswith("stg_"):
-                raise ValueError(
-                    f"Model prefix violation: Model '{self.name}' in layer '{layer_str}' must start with prefix 'stg_'."
-                )
-        elif layer_str == "intermediate":
-            if not name.startswith("int_"):
-                raise ValueError(
-                    f"Model prefix violation: Model '{self.name}' in layer '{layer_str}' must start with prefix 'int_'."
-                )
-        elif layer_str == "mart":
-            if not (name.startswith("dim_") or name.startswith("fct_")):
-                raise ValueError(
-                    f"Model prefix violation: Model '{self.name}' in layer '{layer_str}' must start with prefix 'dim_' or 'fct_'."
-                )
+        allowed_prefixes = LAYER_PREFIX_RULES.get(layer_str, ())
+        if allowed_prefixes and not name.startswith(allowed_prefixes):
+            formatted = " or ".join(f"'{p}'" for p in allowed_prefixes)
+            raise ValueError(
+                f"Model prefix violation: Model '{self.name}' in layer '{layer_str}' must start with prefix {formatted}."
+            )
+
+        # Enforce scd_type whenever kimball_type is dimension
+        if self.kimball_type == KimballType.DIMENSION and self.scd_type is None:
+            raise ValueError(
+                f"Kimball dimension governance violation: Model '{self.name}' with kimball_type='dimension' "
+                f"must specify scd_type ('type_0', 'type_1', or 'type_2')."
+            )
 
         # Enforce SCD Type-2 metadata validation if specified
         if self.scd_type == ScdType.TYPE_2:

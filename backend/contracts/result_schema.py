@@ -25,5 +25,9 @@ class ExecutionReport(BaseModel):
     success: bool
     short_circuited: bool = False
     stages: List[StageTrace] = Field(default_factory=list)
+    gate_3: Optional[StageTrace] = None
     artifacts: Dict[str, Any] = Field(default_factory=dict)
     timestamp: str = Field(default_factory=current_utc_iso)
+
+
+PipelineExecutionResponse = ExecutionReport

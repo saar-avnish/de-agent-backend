@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "de-agent-backend"
 version = "2.0.0"
-description = "Enterprise Data Engineering Agent Control Plane (backend/) & Pure Domain Engine (agent/) up through Stage 2"
+description = "Enterprise Data Engineering Agent Control Plane (backend/) & Pure Domain Engine (agent/) up through Stage 3"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -15,6 +15,7 @@ dependencies = [
     "dbt-duckdb>=1.8.0",
     "jinja2>=3.1.0",
     "pyyaml>=6.0.0",
+    "sqlglot>=25.0.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -4,8 +4,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.contracts.result_schema import ExecutionReport
+from backend.contracts.result_schema import ExecutionReport, PipelineExecutionResponse
 from backend.pipeline.gate_chain import GateChainPipeline
+from backend.pipeline.orchestrator import PipelineOrchestrator
 from backend.dbt_runtime.dbt_adapter import DbtAdapter
 from backend.storage.execution_store import execution_store, RuntimeConfig
 from backend.storage.artifact_store import artifact_store
@@ -102,8 +103,29 @@ def run_stages_up_to_stage_2(req: RunPipelineRequest) -> ExecutionReport:
     report = pipeline.run(
         raw_planner=req.planner,
         manifest_models=req.manifest_models,
+        max_stage=2,
     )
     return report
+
+
+@router.post("/stages/run-to-stage-3", response_model=PipelineExecutionResponse)
+def run_stages_up_to_stage_3(req: RunPipelineRequest) -> PipelineExecutionResponse:
+    """Executes 3-Stage Gate Chain: Stage 1 -> Stage 2 -> Stage 3 (CTE SQL, SQLGlot AST Linting & dbt Unit Tests)."""
+    orchestrator = PipelineOrchestrator(workspace_dir=_override_workspace_dir)
+    return orchestrator.run_to_stage_3(
+        raw_planner=req.planner,
+        manifest_models=req.manifest_models,
+    )
+
+
+@router.post("/stages/run", response_model=PipelineExecutionResponse)
+def run_full_pipeline(req: RunPipelineRequest) -> PipelineExecutionResponse:
+    """Executes the full Stage 1 -> 3 autonomous pipeline orchestrator."""
+    orchestrator = PipelineOrchestrator(workspace_dir=_override_workspace_dir)
+    return orchestrator.run(
+        raw_planner=req.planner,
+        manifest_models=req.manifest_models,
+    )
 
 
 @router.get("/stages/executions/latest", response_model=ExecutionReport)

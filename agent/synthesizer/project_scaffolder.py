@@ -28,13 +28,9 @@ clean-targets:
 
 models:
   {{ project_name }}:
-    {% if has_staging %}staging:
-      +schema: staging
-    {% endif %}{% if has_intermediate %}intermediate:
-      +schema: intermediate
-    {% endif %}{% if has_marts %}marts:
-      +schema: marts
-    {% endif %}
+    {% for folder in active_folders %}{{ folder }}:
+      +schema: {{ folder }}
+    {% endfor %}
 """
 
 PROFILES_TEMPLATE = """
@@ -43,7 +39,7 @@ PROFILES_TEMPLATE = """
   outputs:
     dev:
       type: {{ warehouse }}
-      {% if warehouse == 'duckdb' %}path: ":memory:"
+      {% if warehouse == 'duckdb' %}path: "{{ duckdb_path }}"
       {% elif warehouse == 'bigquery' %}method: oauth
       project: "{{ project_name }}"
       dataset: "analytics"
@@ -56,13 +52,23 @@ PROFILES_TEMPLATE = """
       warehouse: "mock_wh"
       schema: "public"
       threads: 4
-      {% else %}path: ":memory:"
+      {% else %}path: "{{ duckdb_path }}"
       {% endif %}
 """
 
 
 class ProjectScaffolder:
     """Scaffolds complete dbt project workspace with Kimball/Medallion layers and dbt 1.8+ TDD skeletons."""
+
+    LAYER_FOLDER_MAP = {
+        ModelLayer.STAGING: "staging",
+        ModelLayer.INTERMEDIATE: "intermediate",
+        ModelLayer.MART: "marts",
+        ModelLayer.BRONZE: "bronze",
+        ModelLayer.SILVER: "silver",
+        ModelLayer.GOLD: "gold",
+        ModelLayer.PLATINUM: "platinum",
+    }
 
     def __init__(self, workspace_dir: str | Path, yaml_builder: Optional[YamlBuilder] = None):
         self.workspace_dir = Path(workspace_dir)
@@ -72,14 +78,22 @@ class ProjectScaffolder:
         """Creates directory trees, configuration files, source definitions, model properties, and SQL skeletons."""
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
 
-        staging_dir = self.workspace_dir / "models" / "staging"
-        int_dir = self.workspace_dir / "models" / "intermediate"
-        marts_dir = self.workspace_dir / "models" / "marts"
+        models_root = self.workspace_dir / "models"
+        staging_dir = models_root / "staging"
         seeds_dir = self.workspace_dir / "seeds"
         tests_dir = self.workspace_dir / "tests"
         macros_dir = self.workspace_dir / "macros"
 
-        for d in [staging_dir, int_dir, marts_dir, seeds_dir, tests_dir, macros_dir]:
+        active_folder_set = {self.LAYER_FOLDER_MAP.get(m.layer, m.layer.value) for m in planner.models}
+        active_folders = sorted(active_folder_set)
+
+        dirs_to_create = [models_root, seeds_dir, tests_dir, macros_dir]
+        if planner.sources:
+            dirs_to_create.append(staging_dir)
+        for folder in active_folders:
+            dirs_to_create.append(models_root / folder)
+
+        for d in dirs_to_create:
             d.mkdir(parents=True, exist_ok=True)
 
         # Build lookup table of declared source tables -> source name
@@ -92,7 +106,10 @@ class ProjectScaffolder:
         # Clean stale models if clean_stale is enabled
         if clean_stale:
             active_models = {m.name for m in planner.models}
-            for d in [staging_dir, int_dir, marts_dir]:
+            for folder_name in self.LAYER_FOLDER_MAP.values():
+                d = models_root / folder_name
+                if not d.exists():
+                    continue
                 for sql_file in d.glob("*.sql"):
                     if sql_file.stem not in active_models:
                         sql_file.unlink(missing_ok=True)
@@ -101,24 +118,19 @@ class ProjectScaffolder:
                     if model_stem not in active_models:
                         prop_file.unlink(missing_ok=True)
 
-        # Determine active layers to avoid unused configuration warnings in dbt_project.yml
-        has_staging = any(m.layer == ModelLayer.STAGING for m in planner.models)
-        has_intermediate = any(m.layer == ModelLayer.INTERMEDIATE for m in planner.models)
-        has_marts = any(m.layer == ModelLayer.MART for m in planner.models)
-
-        # 1. Scaffold dbt_project.yml
+        # 1. Scaffold dbt_project.yml cleanly for active layer folders
         dbt_project_content = Template(DBT_PROJECT_TEMPLATE).render(
             project_name=planner.project_name,
-            has_staging=has_staging,
-            has_intermediate=has_intermediate,
-            has_marts=has_marts,
+            active_folders=active_folders,
         ).strip()
         (self.workspace_dir / "dbt_project.yml").write_text(dbt_project_content, encoding="utf-8")
 
-        # 2. Scaffold profiles.yml with in-memory duckdb or configured warehouse
+        # 2. Scaffold profiles.yml with file-backed ephemeral sandbox.duckdb or configured warehouse
+        sandbox_duckdb_path = (self.workspace_dir.resolve() / "sandbox.duckdb").as_posix()
         profiles_content = Template(PROFILES_TEMPLATE).render(
             project_name=planner.project_name,
-            warehouse=planner.warehouse or "duckdb"
+            warehouse=planner.warehouse or "duckdb",
+            duckdb_path=sandbox_duckdb_path,
         ).strip()
         (self.workspace_dir / "profiles.yml").write_text(profiles_content, encoding="utf-8")
 
@@ -127,10 +139,15 @@ class ProjectScaffolder:
             str(self.workspace_dir / "profiles.yml"),
         ]
 
-        # 3. Scaffold _sources.yml in staging
-        sources_path = staging_dir / "_sources.yml"
+        # 3. Scaffold _sources.yml (pinning database='sandbox' when warehouse is duckdb)
+        sources_dir = staging_dir if (staging_dir.exists() or "staging" in active_folder_set) else models_root
+        sources_path = sources_dir / "_sources.yml"
         if planner.sources:
-            sources_yaml_content = self.yaml_builder.build_sources_yaml(planner.sources)
+            target_db = "sandbox" if (planner.warehouse or "duckdb").lower() == "duckdb" else None
+            sources_yaml_content = self.yaml_builder.build_sources_yaml(
+                planner.sources,
+                target_database=target_db,
+            )
             sources_path.write_text(sources_yaml_content, encoding="utf-8")
             created_files.append(str(sources_path))
         else:
@@ -138,11 +155,9 @@ class ProjectScaffolder:
 
         # 4. Scaffold model properties and TDD skeletons
         for model in planner.models:
-            target_dir = staging_dir
-            if model.layer == ModelLayer.INTERMEDIATE:
-                target_dir = int_dir
-            elif model.layer == ModelLayer.MART:
-                target_dir = marts_dir
+            folder_name = self.LAYER_FOLDER_MAP.get(model.layer, model.layer.value)
+            target_dir = models_root / folder_name
+            target_dir.mkdir(parents=True, exist_ok=True)
 
             props_yaml = self.yaml_builder.build_model_properties_yaml(model, known_sources=known_sources)
             props_file = target_dir / f"_{model.name}_properties.yml"

@@ -13,6 +13,8 @@ from agent.analyzer.dag_sorter import DagSorter
 from agent.analyzer.blast_radius import BlastRadiusAnalyzer
 from agent.analyzer.dry_checker import DryGrainChecker
 from agent.synthesizer.project_scaffolder import ProjectScaffolder
+from agent.synthesizer.sql_generator import SqlGenerator
+from agent.synthesizer.sql_linter import SqlLinter
 from backend.dbt_runtime.dbt_adapter import DbtAdapter
 from agent.loop.stage2_repair_agent import Stage2RepairAgent
 from backend.storage.artifact_store import artifact_store
@@ -192,8 +194,175 @@ class GraphAndDbtGateHandler(GateHandler):
             ctx.report.success = False
 
 
+class SqlExecutionGateHandler(GateHandler):
+    """Stage 3: 4-Stage CTE SQL Synthesis, SQLGlot AST Linting & Live `dbt test --select test_type:unit` Execution."""
+
+    def __init__(self):
+        super().__init__()
+        self.sql_generator = SqlGenerator()
+        self.sql_linter = SqlLinter()
+
+    @staticmethod
+    def _find_compiled_sql(workspace_dir: Path, project_name: str, folder: str, model_name: str) -> Optional[str]:
+        direct = workspace_dir / "target" / "compiled" / project_name / "models" / folder / f"{model_name}.sql"
+        if direct.exists():
+            return direct.read_text(encoding="utf-8")
+        compiled_base = workspace_dir / "target" / "compiled"
+        if compiled_base.exists():
+            matches = list(compiled_base.rglob(f"{model_name}.sql"))
+            if matches:
+                return matches[0].read_text(encoding="utf-8")
+        return None
+
+    def handle(self, ctx: PipelineContext) -> None:
+        start_time = time.time()
+        stage_trace = StageTrace(
+            stage_name="Stage 3: SQL Synthesis, SQLGlot AST Linting & dbt Unit Tests",
+            status="RUNNING",
+            success=False,
+        )
+
+        try:
+            planner = ctx.planner
+            if not planner:
+                raise ValueError("Stage 3 requires a valid PlannerContract from Stage 1.")
+
+            workspace_path = Path(ctx.workspace_dir)
+            errors: List[str] = []
+
+            # 1. Generate 4-stage CTE SQL models and write them over Stage 2 skeletons
+            generated_sql_map = self.sql_generator.generate_project_sql(planner)
+            generated_sql_files: List[str] = []
+            for model in planner.models:
+                folder = ProjectScaffolder.LAYER_FOLDER_MAP.get(model.layer, model.layer.value)
+                sql_path = workspace_path / "models" / folder / f"{model.name}.sql"
+                sql_path.parent.mkdir(parents=True, exist_ok=True)
+                sql_path.write_text(generated_sql_map[model.name], encoding="utf-8")
+                generated_sql_files.append(f"models/{folder}/{model.name}.sql")
+
+            # 2. Parse & compile generated SQL inside sandbox (dbt compile runs parse + compiles SQL in one pass)
+            adapter = DbtAdapter(project_dir=workspace_path, profiles_dir=workspace_path)
+            warehouse = (planner.warehouse or "duckdb").strip().lower()
+
+            compile_res = None
+            compiled_sql_map: Dict[str, str] = {}
+            manifest_ready = False
+
+            if warehouse == "duckdb":
+                compile_res = adapter.compile()
+                manifest_ready = compile_res.success
+                if not compile_res.success:
+                    errors.append(f"dbt compile failed: {compile_res.error_summary or compile_res.stderr}")
+                for model in planner.models:
+                    folder = ProjectScaffolder.LAYER_FOLDER_MAP.get(model.layer, model.layer.value)
+                    compiled_text = self._find_compiled_sql(workspace_path, planner.project_name, folder, model.name)
+                    if compiled_text is not None:
+                        compiled_sql_map[model.name] = compiled_text
+            else:
+                parse_res = adapter.parse()
+                manifest_ready = parse_res.success
+                if not parse_res.success:
+                    errors.append(f"dbt parse after CTE synthesis failed: {parse_res.error_summary or parse_res.stderr}")
+
+            # 3. SQLGlot AST Linting & Dialect Transpilation
+            sql_to_lint = {
+                m.name: compiled_sql_map.get(m.name, generated_sql_map[m.name])
+                for m in planner.models
+            }
+            model_layer_map = {m.name: m.layer.value for m in planner.models}
+            lint_report = self.sql_linter.lint_models(
+                sql_to_lint,
+                model_layer_map,
+                target_dialect=warehouse,
+            )
+            if not lint_report.passed:
+                for violation in lint_report.violations:
+                    errors.append(f"[{violation.rule}] {violation.model_name}: {violation.message}")
+
+            # 4. Seed sandbox.duckdb schemas & execute `dbt test --select test_type:unit`
+            seed_info: Dict[str, Any] = {"seeded_tables": 0, "tables": []}
+            ut_summary: Dict[str, Any] = {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "error": 0,
+                "skipped": 0,
+                "results": [],
+            }
+            unit_test_res = None
+
+            if manifest_ready and warehouse == "duckdb":
+                seed_info = adapter.seed_sandbox_schemas(planner=planner)
+                unit_test_res = adapter.run_unit_tests()
+                ut_summary = adapter.parse_unit_test_results()
+                if not unit_test_res.success or ut_summary["failed"] > 0 or ut_summary["error"] > 0:
+                    failing_details = [
+                        f"Unit test '{r['name']}' ({r['status']}): {r['message']}"
+                        for r in ut_summary.get("results", [])
+                        if r.get("status") in {"fail", "error"}
+                    ]
+                    if failing_details:
+                        errors.extend(failing_details)
+                    else:
+                        errors.append(
+                            unit_test_res.error_summary
+                            or unit_test_res.stderr
+                            or unit_test_res.stdout
+                            or "dbt unit test execution failed."
+                        )
+
+            duration_ms = round((time.time() - start_time) * 1000, 2)
+            stage_success = len(errors) == 0
+
+            stage_trace.status = "PASSED" if stage_success else "FAILED"
+            stage_trace.success = stage_success
+            stage_trace.duration_ms = duration_ms
+            stage_trace.errors = errors
+            stage_trace.details = {
+                "target_dialect": warehouse,
+                "generated_sql_files": generated_sql_files,
+                "generated_sql": generated_sql_map,
+                "compiled_sql": compiled_sql_map,
+                "lint_passed": lint_report.passed,
+                "lint_models_checked": lint_report.models_checked,
+                "lint_violations": [v.model_dump() for v in lint_report.violations],
+                "transpiled_sql": lint_report.transpiled_sql,
+                "compile_success": compile_res.success if compile_res is not None else None,
+                "compile_output": compile_res.stdout if compile_res is not None else "",
+                "sandbox_seeded_tables": seed_info.get("seeded_tables", 0),
+                "unit_tests": ut_summary,
+                "unit_test_command": unit_test_res.command if unit_test_res is not None else "skipped",
+                "unit_test_output": (
+                    unit_test_res.stdout
+                    if unit_test_res is not None
+                    else f"DuckDB unit tests skipped for non-DuckDB warehouse '{warehouse}'."
+                ),
+            }
+
+            ctx.report.gate_3 = stage_trace
+            ctx.report.stages.append(stage_trace)
+
+            if stage_success:
+                ctx.report.success = True
+                self.pass_to_next(ctx)
+            else:
+                ctx.report.short_circuited = True
+                ctx.report.success = False
+
+        except Exception as ex:
+            duration_ms = round((time.time() - start_time) * 1000, 2)
+            stage_trace.status = "FAILED"
+            stage_trace.success = False
+            stage_trace.duration_ms = duration_ms
+            stage_trace.errors = [str(ex)]
+            ctx.report.gate_3 = stage_trace
+            ctx.report.stages.append(stage_trace)
+            ctx.report.short_circuited = True
+            ctx.report.success = False
+
+
 class GateChainPipeline:
-    """Orchestrator linking Stage 1 -> Stage 2 in a clean GoF Chain of Responsibility."""
+    """Orchestrator linking Stage 1 -> Stage 2 (-> Stage 3) in a GoF Chain of Responsibility."""
 
     def __init__(self, workspace_dir: Optional[str | Path] = None):
         self.workspace_dir = str(Path(workspace_dir).resolve()) if workspace_dir else None
@@ -203,6 +372,7 @@ class GateChainPipeline:
         planner: Optional[PlannerContract] = None,
         raw_planner: Optional[Dict[str, Any]] = None,
         manifest_models: Optional[Dict[str, Any]] = None,
+        max_stage: int = 2,
     ) -> ExecutionReport:
         execution_id = f"exec_{uuid.uuid4().hex[:8]}"
         project_name = planner.project_name if planner else (raw_planner.get("project_name") if raw_planner else "unknown")
@@ -224,10 +394,13 @@ class GateChainPipeline:
                 report=report,
             )
 
-            # Build 2-Stage Chain: ContractGate -> GraphAndDbtGate
+            # Build Chain of Responsibility: Stage 1 -> Stage 2 (-> Stage 3)
             contract_gate = ContractGateHandler()
             graph_dbt_gate = GraphAndDbtGateHandler()
             contract_gate.set_next(graph_dbt_gate)
+            if max_stage >= 3:
+                sql_exec_gate = SqlExecutionGateHandler()
+                graph_dbt_gate.set_next(sql_exec_gate)
 
             # Execute chain starting at Stage 1
             contract_gate.handle(ctx)

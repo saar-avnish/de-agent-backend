@@ -8,7 +8,7 @@ allow_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] or ["*"
 
 app = FastAPI(
     title="Data Engineering Agent (de-agent-v2) Gateway",
-    description="Enterprise-grade Stage 1 -> 2 Gate Chain, Graph Analyzer & dbt 1.8+ TDD Synthesizer",
+    description="Enterprise-grade Stage 1 -> 3 Gate Chain, Graph Analyzer, SQLGlot Linter & dbt 1.8+ TDD Synthesizer",
     version="2.0.0",
 )
 
@@ -28,9 +28,10 @@ def health():
     return {
         "status": "HEALTHY",
         "service": "de-agent-v2-backend",
-        "stage_max": "Stage 2",
+        "stage_max": "Stage 3",
         "stages": [
             "Stage 1: Pydantic v2 Contract & PII Gate",
             "Stage 2: Graph, Strategy & dbt Synthesis Gate",
+            "Stage 3: SQL Synthesis, SQLGlot AST Linting & dbt Unit Tests",
         ],
     }

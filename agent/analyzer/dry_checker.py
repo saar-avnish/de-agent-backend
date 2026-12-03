@@ -16,8 +16,8 @@ class DryGrainChecker:
         grain_registry: Dict[Tuple[str, str, Tuple[str, ...]], str] = {}
 
         for model in models:
-            # We strictly enforce DRY grains in Mart layers (facts and dimensions)
-            if model.layer == ModelLayer.MART:
+            # Enforce DRY grains in Gold / Mart dimensional & fact layers
+            if model.layer in {ModelLayer.MART, ModelLayer.GOLD}:
                 normalized_grain = tuple(sorted(g.lower() for g in model.grain))
                 key = (model.domain.lower(), model.layer.value, normalized_grain)
 

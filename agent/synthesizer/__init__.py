@@ -6,6 +6,8 @@ from agent.synthesizer.materialization_strategy import (
     ViewStrategy,
 )
 from agent.synthesizer.project_scaffolder import ProjectScaffolder
+from agent.synthesizer.sql_generator import SqlGenerator
+from agent.synthesizer.sql_linter import SqlLinter, SqlLintReport, SqlLintViolation
 from agent.synthesizer.yaml_builder import YamlBuilder
 
 __all__ = [
@@ -15,5 +17,9 @@ __all__ = [
     "TableStrategy",
     "ViewStrategy",
     "ProjectScaffolder",
+    "SqlGenerator",
+    "SqlLinter",
+    "SqlLintReport",
+    "SqlLintViolation",
     "YamlBuilder",
 ]

@@ -21,7 +21,11 @@ class YamlBuilder:
     def __init__(self, router: Optional[MaterializationRouter] = None):
         self.router = router or MaterializationRouter()
 
-    def build_sources_yaml(self, sources: List[SourceSpec]) -> str:
+    def build_sources_yaml(
+        self,
+        sources: List[SourceSpec],
+        target_database: Optional[str] = None,
+    ) -> str:
         """Constructs _sources.yml definition for staging layer raw inputs."""
         sources_list: List[Dict[str, Any]] = []
 
@@ -32,8 +36,9 @@ class YamlBuilder:
             }
             if src.schema_name:
                 src_entry["schema"] = src.schema_name
-            if src.database:
-                src_entry["database"] = src.database
+            resolved_db = target_database or src.database
+            if resolved_db:
+                src_entry["database"] = resolved_db
 
             tables_list: List[Dict[str, Any]] = []
             for tbl in src.tables:
