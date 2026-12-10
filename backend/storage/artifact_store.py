@@ -15,6 +15,7 @@ class StoredArtifact(BaseModel):
     extension: str
     size_bytes: int
     content: str
+    custom_override: bool = False
 
 
 class BaseArtifactStore(ABC):
@@ -33,6 +34,11 @@ class BaseArtifactStore(ABC):
     @abstractmethod
     def get_latest_artifacts(self) -> List[StoredArtifact]:
         """Retrieves artifacts from the most recent pipeline execution."""
+        pass
+
+    @abstractmethod
+    def save_custom_artifact(self, exec_id: str, path: str, content: str, category: str) -> StoredArtifact:
+        """Upserts a user-authored artifact (e.g. an edited profiles.yml override) for an execution."""
         pass
 
     @abstractmethod
@@ -116,6 +122,27 @@ class InMemoryArtifactStore(BaseArtifactStore):
                 return []
             return self._store.get(self._latest_exec_id, [])
 
+    def save_custom_artifact(self, exec_id: str, path: str, content: str, category: str) -> StoredArtifact:
+        rel_path = path.replace("\\", "/").lstrip("/")
+        if not rel_path or ".." in rel_path.split("/"):
+            raise ValueError(f"Invalid artifact path '{path}'")
+        name = rel_path.rsplit("/", 1)[-1]
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        artifact = StoredArtifact(
+            path=rel_path,
+            name=name,
+            category=category,
+            extension=ext,
+            size_bytes=len(content.encode("utf-8")),
+            content=content,
+            custom_override=True,
+        )
+        with self._lock:
+            existing = [a for a in self._store.get(exec_id, []) if a.path != rel_path]
+            existing.append(artifact)
+            self._store[exec_id] = existing
+        return artifact
+
     def get_latest_manifest(self) -> Optional[Dict[str, Any]]:
         artifacts = self.get_latest_artifacts()
         for art in artifacts:
@@ -149,6 +176,9 @@ class CloudObjectArtifactStore(BaseArtifactStore):
 
     def get_latest_artifacts(self) -> List[StoredArtifact]:
         return self._fallback.get_latest_artifacts()
+
+    def save_custom_artifact(self, exec_id: str, path: str, content: str, category: str) -> StoredArtifact:
+        return self._fallback.save_custom_artifact(exec_id, path, content, category)
 
     def get_latest_manifest(self) -> Optional[Dict[str, Any]]:
         return self._fallback.get_latest_manifest()

@@ -6,9 +6,12 @@ from backend.storage.artifact_store import (
     artifact_store,
 )
 from backend.storage.execution_store import (
+    AuditRecord,
     ExecutionStore,
     RuntimeConfig,
+    Stage4AuditLog,
     execution_store,
+    stage4_audit_log,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     "ExecutionStore",
     "RuntimeConfig",
     "execution_store",
+    "AuditRecord",
+    "Stage4AuditLog",
+    "stage4_audit_log",
 ]

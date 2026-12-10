@@ -1,4 +1,4 @@
-"""Pure Data Engineering Domain Engine (Graph Analysis, GoF Synthesizers & Self-Healing)."""
+"""Pure Data Engineering Domain Engine (Graph Analysis, GoF Synthesizers, Self-Healing & GitOps Release Export)."""
 
 from agent.analyzer import (
     BlastRadiusAnalyzer,
@@ -17,6 +17,10 @@ from agent.loop import (
     Stage2RepairAgent,
 )
 from agent.synthesizer import (
+    GitOpsExporter,
+    GitOpsExportError,
+    GitOpsPullRequest,
+    GitOpsReleaseBundle,
     IncrementalMergeStrategy,
     MaterializationRouter,
     MaterializationStrategy,
@@ -27,6 +31,7 @@ from agent.synthesizer import (
     SqlLintViolation,
     TableStrategy,
     ViewStrategy,
+    ReleaseApproval,
     YamlBuilder,
 )
 
@@ -43,6 +48,11 @@ __all__ = [
     "RepairAttempt",
     "SelfHealingReport",
     "Stage2RepairAgent",
+    "GitOpsExporter",
+    "GitOpsExportError",
+    "GitOpsPullRequest",
+    "GitOpsReleaseBundle",
+    "ReleaseApproval",
     "IncrementalMergeStrategy",
     "MaterializationRouter",
     "MaterializationStrategy",
