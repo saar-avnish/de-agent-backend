@@ -5,7 +5,7 @@ import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.contracts.planner_schema import PlannerContract
 from backend.contracts.result_schema import ExecutionReport, StageTrace
@@ -15,10 +15,11 @@ from agent.analyzer.dry_checker import DryGrainChecker
 from agent.synthesizer.project_scaffolder import ProjectScaffolder
 from agent.synthesizer.sql_generator import SqlGenerator
 from agent.synthesizer.sql_linter import SqlLinter
-from backend.dbt_runtime.dbt_adapter import DbtAdapter
+from backend.dbt_runtime.dbt_adapter import CLOUD_WAREHOUSES, DbtAdapter
 from agent.loop.stage2_repair_agent import Stage2RepairAgent
 from backend.storage.artifact_store import artifact_store
 from backend.storage.execution_store import execution_store
+from backend.security.rbac import ActorContext, AuthorizationError
 
 
 class PipelineContext(BaseModel):
@@ -28,6 +29,7 @@ class PipelineContext(BaseModel):
     workspace_dir: str
     manifest_models: Optional[Dict[str, Any]] = None
     report: ExecutionReport
+    actor: ActorContext = Field(default_factory=ActorContext.system)
 
 
 class GateHandler(ABC):
@@ -67,6 +69,11 @@ class ContractGateHandler(GateHandler):
                     raise ValueError("No planner configuration provided to pipeline.")
                 ctx.planner = PlannerContract.model_validate(ctx.raw_planner)
 
+            # RBAC scope checks on the validated contract. AuthorizationError (403) is re-raised
+            # below rather than recorded as a failed stage: nothing is synthesized for the caller.
+            ctx.actor.assert_domain_access(ctx.planner.domain)
+            ctx.actor.assert_warehouse_access(ctx.planner.warehouse)
+
             # Summarize PII columns for governance compliance
             pii_columns = [
                 {"model": m.name, "column": c.name, "pii_type": c.pii_type}
@@ -90,6 +97,8 @@ class ContractGateHandler(GateHandler):
             ctx.report.stages.append(stage_trace)
             self.pass_to_next(ctx)
 
+        except AuthorizationError:
+            raise
         except Exception as ex:
             duration_ms = (time.time() - start_time) * 1000
             stage_trace.status = "FAILED"
@@ -142,8 +151,16 @@ class GraphAndDbtGateHandler(GateHandler):
             )
 
             # 4. Scaffolding & YAML / TDD Synthesis (delegated cleanly to ProjectScaffolder)
+            # Cloud warehouses whose dbt adapter plugin is not installed locally are parsed with a
+            # local DuckDB profile (dbt parse never connects); SQL stays warehouse-native.
+            target_warehouse = (planner.warehouse or "duckdb").strip().lower()
+            parse_mode = "native"
+            parse_warehouse = target_warehouse
+            if target_warehouse in CLOUD_WAREHOUSES and not DbtAdapter.adapter_installed(target_warehouse):
+                parse_mode = "offline-duckdb-profile"
+                parse_warehouse = "duckdb"
             scaffolder = ProjectScaffolder(workspace_dir=ctx.workspace_dir)
-            scaffold_result = scaffolder.scaffold(planner)
+            scaffold_result = scaffolder.scaffold(planner, profile_warehouse=parse_warehouse)
 
             # 5. dbt parse validation & Bounded Self-Healing Loop
             adapter = DbtAdapter(project_dir=ctx.workspace_dir, profiles_dir=ctx.workspace_dir)
@@ -162,6 +179,8 @@ class GraphAndDbtGateHandler(GateHandler):
                     "blast_radius": blast_report.model_dump(),
                     "healing_attempts": healing_report.total_attempts,
                     "parse_output": healing_report.final_output,
+                    "target_warehouse": target_warehouse,
+                    "dbt_parse_mode": parse_mode,
                 }
                 ctx.report.artifacts = {
                     "workspace_dir": str(ctx.workspace_dir),
@@ -195,7 +214,11 @@ class GraphAndDbtGateHandler(GateHandler):
 
 
 class SqlExecutionGateHandler(GateHandler):
-    """Stage 3: 4-Stage CTE SQL Synthesis, SQLGlot AST Linting & Live `dbt test --select test_type:unit` Execution."""
+    """Stage 3: warehouse-native CTE SQL synthesis, pure-Python SQL linting and dbt unit tests.
+
+    DuckDB: `dbt compile` + sandbox seeding + `dbt test --select test_type:unit`.
+    BigQuery / Snowflake: `dbt parse` + SqlLinter over the generated warehouse-native SQL.
+    """
 
     def __init__(self):
         super().__init__()
@@ -217,7 +240,7 @@ class SqlExecutionGateHandler(GateHandler):
     def handle(self, ctx: PipelineContext) -> None:
         start_time = time.time()
         stage_trace = StageTrace(
-            stage_name="Stage 3: SQL Synthesis, SQLGlot AST Linting & dbt Unit Tests",
+            stage_name="Stage 3: SQL Synthesis, SQL Linter & dbt Unit Tests",
             status="RUNNING",
             success=False,
         )
@@ -264,7 +287,7 @@ class SqlExecutionGateHandler(GateHandler):
                 if not parse_res.success:
                     errors.append(f"dbt parse after CTE synthesis failed: {parse_res.error_summary or parse_res.stderr}")
 
-            # 3. SQLGlot AST Linting & Dialect Transpilation
+            # 3. Pure-Python SQL linting (structure, balanced parens, NO_SELECT_STAR in gold/platinum)
             sql_to_lint = {
                 m.name: compiled_sql_map.get(m.name, generated_sql_map[m.name])
                 for m in planner.models
@@ -320,13 +343,13 @@ class SqlExecutionGateHandler(GateHandler):
             stage_trace.errors = errors
             stage_trace.details = {
                 "target_dialect": warehouse,
+                "dbt_validation": "compile+unit-tests" if warehouse == "duckdb" else "parse+lint",
                 "generated_sql_files": generated_sql_files,
                 "generated_sql": generated_sql_map,
                 "compiled_sql": compiled_sql_map,
                 "lint_passed": lint_report.passed,
                 "lint_models_checked": lint_report.models_checked,
                 "lint_violations": [v.model_dump() for v in lint_report.violations],
-                "transpiled_sql": lint_report.transpiled_sql,
                 "compile_success": compile_res.success if compile_res is not None else None,
                 "compile_output": compile_res.stdout if compile_res is not None else "",
                 "sandbox_seeded_tables": seed_info.get("seeded_tables", 0),
@@ -373,15 +396,25 @@ class GateChainPipeline:
         raw_planner: Optional[Dict[str, Any]] = None,
         manifest_models: Optional[Dict[str, Any]] = None,
         max_stage: int = 2,
+        actor: Optional[ActorContext] = None,
     ) -> ExecutionReport:
+        """
+        :param actor: the authorized caller. HTTP routes always pass the request's actor; direct
+            in-process callers default to ``ActorContext.system()``. Raises AuthorizationError (403)
+            when the actor may not touch the planner's domain or warehouse.
+        """
+        actor = actor or ActorContext.system()
         execution_id = f"exec_{uuid.uuid4().hex[:8]}"
         project_name = planner.project_name if planner else (raw_planner.get("project_name") if raw_planner else "unknown")
+        domain = planner.domain if planner else (raw_planner.get("domain") if raw_planner else None)
 
         report = ExecutionReport(
             execution_id=execution_id,
             project_name=project_name,
+            domain=str(domain).lower() if domain else None,
             success=False,
             short_circuited=False,
+            actor=actor.audit_trace(),
         )
 
         def _execute_in_sandbox(active_dir: str) -> ExecutionReport:
@@ -392,6 +425,7 @@ class GateChainPipeline:
                 workspace_dir=active_dir,
                 manifest_models=manifest_models,
                 report=report,
+                actor=actor,
             )
 
             # Build Chain of Responsibility: Stage 1 -> Stage 2 (-> Stage 3)
@@ -404,6 +438,11 @@ class GateChainPipeline:
 
             # Execute chain starting at Stage 1
             contract_gate.handle(ctx)
+
+            # Attribute every executed stage to the caller (who ran it, through which upstream hops).
+            actor_trace = actor.audit_trace()
+            for stage in ctx.report.stages:
+                stage.details["actor"] = actor_trace
 
             # Capture all synthesized artifacts into artifact_store before sandbox teardown
             captured = artifact_store.capture_artifacts(execution_id, active_dir)

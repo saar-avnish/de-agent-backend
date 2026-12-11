@@ -147,7 +147,7 @@ class ProductionApprovalGate:
                 trace.status, trace.errors = "FAILED", [str(ex)]
                 trace.completed_at = current_utc_iso()
                 trace.duration_ms = round((time.time() - start) * 1000, 2)
-                trace.details = {"approval": approval.model_dump()}
+                trace.details = {"approval": approval.model_dump(), "actor": actor.audit_trace()}
                 report.gate_4 = trace
                 report.promotion_status = "PENDING_APPROVAL"
                 self.executions.update(report)
@@ -161,6 +161,7 @@ class ProductionApprovalGate:
             trace.completed_at = current_utc_iso()
             trace.duration_ms = round((time.time() - start) * 1000, 2)
             trace.details = {
+                "actor": actor.audit_trace(),
                 "approval": approval.model_dump(),
                 "target_warehouse": bundle.target_warehouse,
                 "profiles_source": bundle.profiles_source,

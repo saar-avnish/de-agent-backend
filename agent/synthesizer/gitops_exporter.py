@@ -350,7 +350,7 @@ class GitOpsExporter:
         ut = g3.get("unit_tests") or {}
         lines += [
             "",
-            "## Gate 3: SQLGlot Lint & dbt Unit Tests",
+            "## Gate 3: SQL Linter & dbt Unit Tests",
             "",
             f"- Dialect: `{g3.get('target_dialect', warehouse)}`",
             f"- Lint: {'PASSED' if g3.get('lint_passed') else 'FAILED'} "

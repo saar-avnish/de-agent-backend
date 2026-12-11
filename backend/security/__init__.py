@@ -1,6 +1,7 @@
 from backend.security.rbac import (
     PERMISSION_MATRIX,
     ActorContext,
+    AuthorizationError,
     UserRole,
     get_current_actor,
     require_permission,
@@ -9,6 +10,7 @@ from backend.security.rbac import (
 __all__ = [
     "PERMISSION_MATRIX",
     "ActorContext",
+    "AuthorizationError",
     "UserRole",
     "get_current_actor",
     "require_permission",

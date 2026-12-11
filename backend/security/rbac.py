@@ -1,24 +1,31 @@
-"""Multi-Layer RBAC context propagation for the FastAPI control plane.
+"""Whole-project, authorization-only RBAC.
 
-Identity is asserted by an upstream gateway / IDE shell via request headers:
+There is no authentication here: identity is asserted by the trusted upstream proxy
+(portal gateway / orchestrator agent) through request headers, and this module only
+decides what that identity may do. Nothing in this service returns 401.
 
-    X-User-Role       admin | maintainer | contributor | viewer   ("member" -> contributor)
-    X-User-Id         stable user identifier
-    X-User-Email      optional email
-    X-Upstream-Chain  comma-separated list of upstream services/hops the request traversed
+    X-User-Id          stable user identifier                       (default "anonymous")
+    X-User-Email       optional email
+    X-User-Role        admin | maintainer | contributor | viewer     (member -> contributor;
+                                                                      missing -> viewer)
+    X-Upstream-Chain   upstream hops, separated by "," or "->"
+    X-Allowed-Domains  CSV of business domains the caller may touch  (default "*")
 
-When ``RBAC_ENFORCE_STRICT`` is unset or ``"false"`` a request without ``X-User-Role``
-resolves to ``admin`` so existing unauthenticated clients and test suites keep working.
-With ``RBAC_ENFORCE_STRICT="true"`` a missing role resolves to least-privilege ``viewer``.
+Deployment requirement: the proxy must strip any client-supplied copies of these headers
+and set them itself, otherwise any caller can claim any role.
 """
 from __future__ import annotations
 
-import os
+import re
 from enum import Enum
-from typing import Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field, computed_field
+
+if TYPE_CHECKING:  # pragma: no cover
+    from backend.contracts.result_schema import ExecutionReport
+    from backend.storage.artifact_store import StoredArtifact
 
 
 class UserRole(str, Enum):
@@ -28,9 +35,9 @@ class UserRole(str, Enum):
     VIEWER = "viewer"
 
 
-ROLE_ALIASES: Dict[str, UserRole] = {
-    "member": UserRole.CONTRIBUTOR,
-}
+ROLE_ALIASES: Dict[str, UserRole] = {"member": UserRole.CONTRIBUTOR}
+DEFAULT_ROLE = UserRole.VIEWER
+WILDCARD_DOMAIN = "*"
 
 # Single source of truth for the permission matrix.
 PERMISSION_MATRIX: Dict[str, frozenset[UserRole]] = {
@@ -44,12 +51,29 @@ PERMISSION_MATRIX: Dict[str, frozenset[UserRole]] = {
     "can_view_unmasked_pii": frozenset({UserRole.ADMIN, UserRole.MAINTAINER}),
 }
 
-HEADER_ROLE = "X-User-Role"
+# Warehouses each role may synthesize/run against. Contributors are sandbox-only.
+ROLE_WAREHOUSES: Dict[UserRole, Optional[frozenset[str]]] = {
+    UserRole.ADMIN: None,  # unrestricted
+    UserRole.MAINTAINER: None,
+    UserRole.CONTRIBUTOR: frozenset({"duckdb"}),
+    UserRole.VIEWER: frozenset({"duckdb"}),
+}
+
 HEADER_USER_ID = "X-User-Id"
 HEADER_EMAIL = "X-User-Email"
+HEADER_ROLE = "X-User-Role"
 HEADER_UPSTREAM_CHAIN = "X-Upstream-Chain"
+HEADER_ALLOWED_DOMAINS = "X-Allowed-Domains"
 
 ANONYMOUS_USER_ID = "anonymous"
+
+
+class AuthorizationError(HTTPException):
+    """403 raised for any RBAC denial. Being an HTTPException, FastAPI renders it directly,
+    and pipeline code re-raises it instead of recording a failed stage."""
+
+    def __init__(self, detail: str):
+        super().__init__(status_code=403, detail=detail)
 
 
 def normalize_role(raw: str) -> UserRole:
@@ -60,14 +84,17 @@ def normalize_role(raw: str) -> UserRole:
     return UserRole(value)
 
 
-def is_strict_mode() -> bool:
-    return os.environ.get("RBAC_ENFORCE_STRICT", "false").strip().lower() == "true"
-
-
 def parse_upstream_chain(raw: Optional[str]) -> List[str]:
     if not raw:
         return []
-    return [hop.strip() for hop in raw.split(",") if hop.strip()]
+    return [hop.strip() for hop in re.split(r",|->", raw) if hop.strip()]
+
+
+def parse_allowed_domains(raw: Optional[str]) -> List[str]:
+    domains = [d.strip().lower() for d in (raw or "").split(",") if d.strip()]
+    if not domains or WILDCARD_DOMAIN in domains:
+        return [WILDCARD_DOMAIN]
+    return sorted(set(domains))
 
 
 class ActorContext(BaseModel):
@@ -75,12 +102,23 @@ class ActorContext(BaseModel):
     email: Optional[str] = None
     role: UserRole
     upstream_layers: List[str] = Field(default_factory=list)
+    allowed_domains: List[str] = Field(default_factory=lambda: [WILDCARD_DOMAIN])
+
+    @classmethod
+    def system(cls) -> "ActorContext":
+        """In-process caller (orchestrator / scripts / tests calling the pipeline directly)."""
+        return cls(user_id="system", role=UserRole.ADMIN, upstream_layers=["in-process"])
+
+    # ------------------------------------------------------------------ permissions
 
     def has_permission(self, permission_attr: str) -> bool:
         allowed = PERMISSION_MATRIX.get(permission_attr)
         if allowed is None:
             raise KeyError(f"Unknown RBAC permission '{permission_attr}'")
         return self.role in allowed
+
+    def permissions(self) -> Dict[str, bool]:
+        return {perm: self.role in allowed for perm, allowed in PERMISSION_MATRIX.items()}
 
     @computed_field
     @property
@@ -122,63 +160,104 @@ class ActorContext(BaseModel):
     def can_view_unmasked_pii(self) -> bool:
         return self.has_permission("can_view_unmasked_pii")
 
-    def permissions(self) -> Dict[str, bool]:
-        return {perm: self.role in allowed for perm, allowed in PERMISSION_MATRIX.items()}
+    # ------------------------------------------------------------------ scoped checks
 
-    def audit_trace(self) -> Dict[str, object]:
-        """Compact identity trace attached to ExecutionReport.actor and audit records."""
+    @property
+    def has_all_domains(self) -> bool:
+        return WILDCARD_DOMAIN in self.allowed_domains
+
+    def can_access_domain(self, domain: Optional[str]) -> bool:
+        if self.has_all_domains:
+            return True
+        return bool(domain) and domain.strip().lower() in self.allowed_domains
+
+    def assert_domain_access(self, domain: Optional[str]) -> None:
+        if not self.can_access_domain(domain):
+            raise AuthorizationError(
+                f"RBAC: user '{self.user_id}' ({self.role.value}) may not access domain "
+                f"'{domain or 'unknown'}'. Allowed domains ({HEADER_ALLOWED_DOMAINS}): "
+                f"{', '.join(self.allowed_domains)}."
+            )
+
+    def assert_warehouse_access(self, warehouse: Optional[str]) -> None:
+        allowed = ROLE_WAREHOUSES.get(self.role)
+        target = (warehouse or "duckdb").strip().lower()
+        if allowed is not None and target not in allowed:
+            raise AuthorizationError(
+                f"RBAC: role '{self.role.value}' may only run against {', '.join(sorted(allowed))}; "
+                f"warehouse '{target}' requires Maintainer or Admin role."
+            )
+
+    # ------------------------------------------------------------------ response redaction
+
+    def redact_report(self, report: "ExecutionReport") -> "ExecutionReport":
+        """Returns the report as this actor may see it (stored report is never modified)."""
+        if self.can_view_unmasked_pii:
+            return report
+        from backend.security.redaction import redact_report
+
+        return redact_report(report)
+
+    def redact_artifacts(
+        self,
+        artifacts: Iterable["StoredArtifact"],
+        report: Optional["ExecutionReport"] = None,
+    ) -> List[Dict[str, Any]]:
+        """Artifacts as this actor may see them: masks PII fixture values and profiles.yml secrets."""
+        if self.can_view_unmasked_pii:
+            return [a.model_dump() for a in artifacts]
+        from backend.security.redaction import pii_columns_from_report, redact_artifacts
+
+        return redact_artifacts(artifacts, pii_columns_from_report(report) if report else set())
+
+    def audit_trace(self) -> Dict[str, Any]:
+        """Compact identity trace attached to ExecutionReport.actor, StageTrace.details and audit records."""
         return {
             "user_id": self.user_id,
             "email": self.email,
             "role": self.role.value,
             "upstream_layers": list(self.upstream_layers),
+            "allowed_domains": list(self.allowed_domains),
         }
 
 
 def get_current_actor(request: Request) -> ActorContext:
-    """FastAPI dependency resolving the calling actor from upstream identity headers."""
+    """FastAPI dependency resolving the caller from trusted upstream proxy headers (never 401)."""
     raw_role = request.headers.get(HEADER_ROLE)
     if raw_role is None or not raw_role.strip():
-        role = UserRole.VIEWER if is_strict_mode() else UserRole.ADMIN
+        role = DEFAULT_ROLE
     else:
         try:
             role = normalize_role(raw_role)
         except ValueError:
             valid = sorted([r.value for r in UserRole] + list(ROLE_ALIASES))
-            raise HTTPException(
-                status_code=403,
-                detail=f"RBAC: unrecognized role '{raw_role}' in {HEADER_ROLE} header. Valid roles: {', '.join(valid)}.",
+            raise AuthorizationError(
+                f"RBAC: unrecognized role '{raw_role}' in {HEADER_ROLE} header. Valid roles: {', '.join(valid)}."
             )
 
-    user_id = (request.headers.get(HEADER_USER_ID) or "").strip() or ANONYMOUS_USER_ID
-    email = (request.headers.get(HEADER_EMAIL) or "").strip() or None
-
     return ActorContext(
-        user_id=user_id,
-        email=email,
+        user_id=(request.headers.get(HEADER_USER_ID) or "").strip() or ANONYMOUS_USER_ID,
+        email=(request.headers.get(HEADER_EMAIL) or "").strip() or None,
         role=role,
         upstream_layers=parse_upstream_chain(request.headers.get(HEADER_UPSTREAM_CHAIN)),
+        allowed_domains=parse_allowed_domains(request.headers.get(HEADER_ALLOWED_DOMAINS)),
     )
 
 
-def require_permission(permission_attr: str) -> Callable[[Request], ActorContext]:
-    """Builds a FastAPI dependency that resolves the actor and enforces ``permission_attr`` (403 otherwise)."""
+def require_permission(permission_attr: str) -> Callable[..., ActorContext]:
+    """Builds a FastAPI dependency that enforces ``permission_attr`` for the resolved actor (403 otherwise)."""
     if permission_attr not in PERMISSION_MATRIX:
         raise KeyError(f"Unknown RBAC permission '{permission_attr}'")
 
     allowed_roles = sorted(r.value for r in PERMISSION_MATRIX[permission_attr])
 
-    def _dependency(request: Request) -> ActorContext:
-        actor = get_current_actor(request)
+    def _dependency(actor: ActorContext = Depends(get_current_actor)) -> ActorContext:
         if not actor.has_permission(permission_attr):
             chain = " -> ".join(actor.upstream_layers) if actor.upstream_layers else "direct"
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"RBAC: permission '{permission_attr}' denied for user '{actor.user_id}' "
-                    f"with role '{actor.role.value}' (upstream chain: {chain}). "
-                    f"Required role(s): {', '.join(allowed_roles)}."
-                ),
+            raise AuthorizationError(
+                f"RBAC: permission '{permission_attr}' denied for user '{actor.user_id}' "
+                f"with role '{actor.role.value}' (upstream chain: {chain}). "
+                f"Required role(s): {', '.join(allowed_roles)}."
             )
         return actor
 
@@ -189,9 +268,12 @@ def require_permission(permission_attr: str) -> Callable[[Request], ActorContext
 __all__ = [
     "UserRole",
     "ActorContext",
+    "AuthorizationError",
     "PERMISSION_MATRIX",
+    "ROLE_WAREHOUSES",
     "get_current_actor",
     "require_permission",
     "normalize_role",
-    "is_strict_mode",
+    "parse_allowed_domains",
+    "parse_upstream_chain",
 ]

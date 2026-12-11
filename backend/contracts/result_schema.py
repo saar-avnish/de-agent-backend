@@ -25,6 +25,7 @@ class StageTrace(BaseModel):
 class ExecutionReport(BaseModel):
     execution_id: str
     project_name: str
+    domain: Optional[str] = None
     success: bool
     short_circuited: bool = False
     stages: List[StageTrace] = Field(default_factory=list)

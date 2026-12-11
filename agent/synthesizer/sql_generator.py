@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 from backend.contracts.planner_schema import (
     ColumnRole,
     ColumnSpec,
@@ -13,38 +14,141 @@ from backend.contracts.planner_schema import (
 )
 
 
+@dataclass(frozen=True)
+class WarehouseDialect:
+    """Warehouse-native SQL vocabulary: data types, hashing, string concatenation and timestamps."""
+
+    name: str
+    types: Dict[str, str]
+    default_type: str
+    string_type: str
+    float_type: str
+    timestamp_type: str
+    hash_template: str  # "{expr}" is replaced by the expression to hash
+    supports_concat_ws: bool = True
+    current_timestamp: str = "CURRENT_TIMESTAMP"
+
+    def cast(self, expr: str, raw_type: Optional[str]) -> str:
+        return f"CAST({expr} AS {self.sql_type(raw_type)})"
+
+    def sql_type(self, raw_type: Optional[str]) -> str:
+        if not raw_type:
+            return self.default_type
+        return self.types.get(raw_type.strip().lower(), self.default_type)
+
+    def concat_ws(self, separator: str, exprs: Sequence[str]) -> str:
+        if self.supports_concat_ws:
+            return f"CONCAT_WS('{separator}', {', '.join(exprs)})"
+        # BigQuery has no CONCAT_WS: interleave the separator explicitly.
+        parts: List[str] = []
+        for idx, expr in enumerate(exprs):
+            if idx:
+                parts.append(f"'{separator}'")
+            parts.append(expr)
+        return f"CONCAT({', '.join(parts)})" if len(parts) > 1 else (parts[0] if parts else "''")
+
+    def md5_hex(self, expr: str) -> str:
+        return self.hash_template.format(expr=expr)
+
+    def surrogate_key(self, columns: Sequence[str]) -> str:
+        """Deterministic hex MD5 over '|'-joined, NULL-safe string casts of ``columns``."""
+        if not columns:
+            return self.md5_hex("''")
+        parts = [f"COALESCE(CAST({c} AS {self.string_type}), '')" for c in columns]
+        return self.md5_hex(self.concat_ws("|", parts))
+
+    def now(self) -> str:
+        return f"CAST({self.current_timestamp} AS {self.timestamp_type})"
+
+
+DUCKDB_DIALECT = WarehouseDialect(
+    name="duckdb",
+    types={
+        "int": "INTEGER", "integer": "INTEGER", "bigint": "BIGINT", "smallint": "SMALLINT",
+        "float": "DOUBLE", "double": "DOUBLE", "numeric": "DOUBLE", "decimal": "DECIMAL(18, 2)",
+        "number": "DOUBLE", "varchar": "VARCHAR", "string": "VARCHAR", "text": "VARCHAR",
+        "date": "DATE", "timestamp": "TIMESTAMP", "datetime": "TIMESTAMP",
+        "bool": "BOOLEAN", "boolean": "BOOLEAN",
+    },
+    default_type="VARCHAR",
+    string_type="VARCHAR",
+    float_type="DOUBLE",
+    timestamp_type="TIMESTAMP",
+    hash_template="MD5({expr})",
+)
+
+BIGQUERY_DIALECT = WarehouseDialect(
+    name="bigquery",
+    types={
+        "int": "INT64", "integer": "INT64", "bigint": "INT64", "smallint": "INT64",
+        "float": "FLOAT64", "double": "FLOAT64", "numeric": "FLOAT64", "decimal": "NUMERIC",
+        "number": "FLOAT64", "varchar": "STRING", "string": "STRING", "text": "STRING",
+        "date": "DATE", "timestamp": "TIMESTAMP", "datetime": "DATETIME",
+        "bool": "BOOL", "boolean": "BOOL",
+    },
+    default_type="STRING",
+    string_type="STRING",
+    float_type="FLOAT64",
+    timestamp_type="TIMESTAMP",
+    hash_template="TO_HEX(MD5({expr}))",
+    supports_concat_ws=False,
+    current_timestamp="CURRENT_TIMESTAMP()",
+)
+
+SNOWFLAKE_DIALECT = WarehouseDialect(
+    name="snowflake",
+    types={
+        "int": "NUMBER(38, 0)", "integer": "NUMBER(38, 0)", "bigint": "NUMBER(38, 0)",
+        "smallint": "NUMBER(38, 0)", "float": "FLOAT", "double": "FLOAT", "numeric": "FLOAT",
+        "decimal": "NUMBER(18, 2)", "number": "FLOAT", "varchar": "VARCHAR", "string": "VARCHAR",
+        "text": "VARCHAR", "date": "DATE", "timestamp": "TIMESTAMP_NTZ", "datetime": "TIMESTAMP_NTZ",
+        "bool": "BOOLEAN", "boolean": "BOOLEAN",
+    },
+    default_type="VARCHAR",
+    string_type="VARCHAR",
+    float_type="FLOAT",
+    timestamp_type="TIMESTAMP_NTZ",
+    hash_template="MD5({expr})",
+)
+
+WAREHOUSE_DIALECTS: Dict[str, WarehouseDialect] = {
+    d.name: d for d in (DUCKDB_DIALECT, BIGQUERY_DIALECT, SNOWFLAKE_DIALECT)
+}
+
+
+def resolve_dialect(warehouse: Optional[str]) -> WarehouseDialect:
+    key = (warehouse or "duckdb").strip().lower()
+    if key not in WAREHOUSE_DIALECTS:
+        raise ValueError(
+            f"Unsupported warehouse '{warehouse}'. Supported: {', '.join(sorted(WAREHOUSE_DIALECTS))}."
+        )
+    return WAREHOUSE_DIALECTS[key]
+
+
 class SqlGenerator:
-    """Synthesizes standardized 4-CTE Medallion/Kimball SQL models (eliminating SELECT * stubs)."""
+    """Synthesizes standardized 4-CTE Medallion/Kimball SQL models in the target warehouse's native SQL.
+
+    Types, hashing and string functions come from the planner's warehouse (``duckdb``, ``bigquery``,
+    ``snowflake``), so no transpilation step is needed downstream.
+    """
 
     SOURCE_REGEX = re.compile(r"source\(['\"]([a-zA-Z0-9_]+)['\"]\s*,\s*['\"]([a-zA-Z0-9_]+)['\"]\)")
     REF_REGEX = re.compile(r"ref\(['\"]([a-zA-Z0-9_]+)['\"]\)")
 
-    TYPE_CAST_MAP: Dict[str, str] = {
-        "int": "INTEGER",
-        "integer": "INTEGER",
-        "bigint": "BIGINT",
-        "smallint": "SMALLINT",
-        "float": "DOUBLE",
-        "double": "DOUBLE",
-        "numeric": "DOUBLE",
-        "decimal": "DECIMAL(18, 2)",
-        "number": "DOUBLE",
-        "varchar": "VARCHAR",
-        "string": "VARCHAR",
-        "text": "VARCHAR",
-        "date": "DATE",
-        "timestamp": "TIMESTAMP",
-        "datetime": "TIMESTAMP",
-        "bool": "BOOLEAN",
-        "boolean": "BOOLEAN",
-    }
+    # DuckDB type map, kept for callers that referenced it before dialects existed.
+    TYPE_CAST_MAP: Dict[str, str] = dict(DUCKDB_DIALECT.types)
+
+    def __init__(self, warehouse: Optional[str] = None):
+        self.dialect: WarehouseDialect = resolve_dialect(warehouse)
 
     def generate_project_sql(self, planner: PlannerContract) -> Dict[str, str]:
-        """Generates 4-stage CTE SQL content keyed by model name."""
+        """Generates 4-stage CTE SQL content keyed by model name, native to ``planner.warehouse``."""
+        target = resolve_dialect(planner.warehouse)
+        generator = self if target is self.dialect else SqlGenerator(warehouse=target.name)
         model_map = {m.name: m for m in planner.models}
-        source_map = self._build_source_map(planner.sources)
+        source_map = generator._build_source_map(planner.sources)
         return {
-            model.name: self.generate_model_sql(model, model_map=model_map, source_map=source_map)
+            model.name: generator.generate_model_sql(model, model_map=model_map, source_map=source_map)
             for model in planner.models
         }
 
@@ -97,7 +201,7 @@ class SqlGenerator:
         # Assemble standardized 4-stage CTE SQL
         sql_parts = [
             f"-- Stage 3 Synthesized SQL for {model.name}",
-            f"-- Layer: {model.layer.value} | Kimball Type: {kimball.value} | SCD Type: {model.scd_type.value if model.scd_type else 'none'}",
+            f"-- Layer: {model.layer.value} | Kimball Type: {kimball.value} | SCD Type: {model.scd_type.value if model.scd_type else 'none'} | Warehouse: {self.dialect.name}",
             "",
             "WITH import_sources AS (",
             "    SELECT",
@@ -253,10 +357,7 @@ class SqlGenerator:
         return ["1 AS dummy_id"]
 
     def _sql_type(self, raw_type: Optional[str]) -> str:
-        if not raw_type:
-            return "VARCHAR"
-        key = raw_type.strip().lower()
-        return self.TYPE_CAST_MAP.get(key, "VARCHAR")
+        return self.dialect.sql_type(raw_type)
 
     def _build_cleansed_expressions(
         self,
@@ -283,15 +384,15 @@ class SqlGenerator:
             elif clower in scd2_names and model.scd_type == ScdType.TYPE_2:
                 # SCD Type 2 fields initialized cleanly in business_logic_and_joins if not in upstream
                 if clower == "valid_from":
-                    exprs.append("CAST(CURRENT_TIMESTAMP AS TIMESTAMP) AS valid_from")
+                    exprs.append(f"{self.dialect.now()} AS valid_from")
                 elif clower == "valid_to":
-                    exprs.append("CAST(NULL AS TIMESTAMP) AS valid_to")
+                    exprs.append(f"CAST(NULL AS {self.dialect.timestamp_type}) AS valid_to")
                 else:
                     exprs.append("TRUE AS is_current")
             elif cname.endswith("_id") and "id" in upstream_col_set:
                 exprs.append(f"CAST(id AS {sql_t}) AS {cname}")
             elif clower == "amount_usd" and "amount_cents" in upstream_col_set:
-                exprs.append("ROUND(CAST(amount_cents AS DOUBLE) / 100.0, 2) AS amount_usd")
+                exprs.append(f"ROUND(CAST(amount_cents AS {self.dialect.float_type}) / 100.0, 2) AS amount_usd")
             elif clower == "net_amount" and "gross_amount" in upstream_col_set:
                 exprs.append(f"CAST(gross_amount AS {sql_t}) AS net_amount")
             elif clower == "order_date" and "order_ts" in upstream_col_set:
@@ -303,9 +404,9 @@ class SqlGenerator:
             elif clower == "total_revenue" and "gross_amount" in upstream_col_set:
                 exprs.append(f"CAST(gross_amount AS {sql_t}) AS total_revenue")
             elif (clower.endswith("_sk") or clower.endswith("_hk")) and model.grain:
-                grain_expr = "CONCAT_WS('|', " + ", ".join(f"COALESCE(CAST({g} AS VARCHAR), '')" for g in model.grain if g.lower() in upstream_col_set or g.lower() in seen) + ")"
-                if "COALESCE" in grain_expr:
-                    exprs.append(f"MD5({grain_expr}) AS {cname}")
+                key_cols = [g for g in model.grain if g.lower() in upstream_col_set or g.lower() in seen]
+                if key_cols:
+                    exprs.append(f"{self.dialect.surrogate_key(key_cols)} AS {cname}")
                 else:
                     exprs.append(f"CAST(NULL AS {sql_t}) AS {cname}")
             else:
@@ -401,7 +502,7 @@ class SqlGenerator:
             col_spec = col_lookup.get(alias.lower())
             if model.scd_type == ScdType.TYPE_2 and alias.lower() in scd2_set:
                 if alias.lower() == "valid_from":
-                    select_exprs.append("COALESCE(base.valid_from, CAST(CURRENT_TIMESTAMP AS TIMESTAMP)) AS valid_from")
+                    select_exprs.append(f"COALESCE(base.valid_from, {self.dialect.now()}) AS valid_from")
                 elif alias.lower() == "valid_to":
                     select_exprs.append("base.valid_to AS valid_to")
                 else:
@@ -412,14 +513,14 @@ class SqlGenerator:
                 and col_spec.column_role == ColumnRole.PRIMARY_KEY
                 and alias.lower().endswith(("_sk", "_hk"))
             ):
-                grain_join = ", ".join(f"COALESCE(CAST(base.{g} AS VARCHAR), '')" for g in grain_cols) or "''"
-                select_exprs.append(f"MD5(CONCAT_WS('|', {grain_join})) AS {alias}")
+                key = self.dialect.surrogate_key([f"base.{g}" for g in grain_cols])
+                select_exprs.append(f"{key} AS {alias}")
             else:
                 select_exprs.append(f"base.{alias} AS {alias}")
 
         # Add deterministic Kimball surrogate key tracking field when dimension/fact lacks *_sk in final output
         if kimball in {KimballType.DIMENSION, KimballType.FACT, KimballType.BRIDGE} and grain_cols:
-            grain_join = ", ".join(f"COALESCE(CAST(base.{g} AS VARCHAR), '')" for g in grain_cols)
-            select_exprs.append(f"MD5(CONCAT_WS('|', {grain_join})) AS _kimball_surrogate_key")
+            key = self.dialect.surrogate_key([f"base.{g}" for g in grain_cols])
+            select_exprs.append(f"{key} AS _kimball_surrogate_key")
 
         return ",\n        ".join(select_exprs), from_clause, where_clause, group_clause

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import importlib.util
 import json
 import os
 import re
@@ -7,7 +8,23 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import duckdb
+import yaml
 from pydantic import BaseModel
+
+SUPPORTED_WAREHOUSES = ("duckdb", "bigquery", "snowflake")
+CLOUD_WAREHOUSES = ("bigquery", "snowflake")
+
+# Env vars that must all be set for a live (online) cloud `dbt debug`.
+CLOUD_CREDENTIAL_ENV: Dict[str, Tuple[str, ...]] = {
+    "bigquery": ("DBT_BIGQUERY_PROJECT", "DBT_BIGQUERY_KEYFILE"),
+    "snowflake": (
+        "DBT_SNOWFLAKE_ACCOUNT",
+        "DBT_SNOWFLAKE_USER",
+        "DBT_ENV_SECRET_SNOWFLAKE_PASSWORD",
+    ),
+}
+
+OFFLINE_VERIFY_COMMAND = "offline-dialect-verify"
 
 
 class DbtCommandResult(BaseModel):
@@ -328,9 +345,138 @@ class DbtAdapter:
         """Inspects the file-backed DuckDB catalog inside the active sandbox directory."""
         return self.inspect_sandbox_db(self.project_dir / db_filename)
 
+    @staticmethod
+    def adapter_installed(warehouse: str) -> bool:
+        """Whether the dbt adapter plugin for ``warehouse`` (e.g. dbt-bigquery) is importable locally."""
+        try:
+            return importlib.util.find_spec(f"dbt.adapters.{warehouse}") is not None
+        except (ImportError, ValueError):
+            return False
+
+    @staticmethod
+    def missing_cloud_credentials(warehouse: str) -> List[str]:
+        return [name for name in CLOUD_CREDENTIAL_ENV.get(warehouse, ()) if not os.environ.get(name)]
+
+    @classmethod
+    def is_offline_dialect(cls, warehouse: str) -> bool:
+        """Cloud warehouse that cannot be reached live here (adapter plugin or credentials missing)."""
+        wh = (warehouse or "duckdb").strip().lower()
+        return wh in CLOUD_WAREHOUSES and (
+            not cls.adapter_installed(wh) or bool(cls.missing_cloud_credentials(wh))
+        )
+
+    @staticmethod
+    def _cloud_profile(project_name: str, warehouse: str) -> str:
+        """Env-var-driven cloud profile (same shape as the Stage 4 release profile)."""
+        if warehouse == "bigquery":
+            output = {
+                "type": "bigquery",
+                "method": "service-account",
+                "keyfile": "{{ env_var('DBT_BIGQUERY_KEYFILE', '') }}",
+                "project": "{{ env_var('DBT_BIGQUERY_PROJECT', '') }}",
+                "dataset": "{{ env_var('DBT_BIGQUERY_DATASET', 'analytics') }}",
+                "threads": 4,
+            }
+        else:
+            output = {
+                "type": "snowflake",
+                "account": "{{ env_var('DBT_SNOWFLAKE_ACCOUNT', '') }}",
+                "user": "{{ env_var('DBT_SNOWFLAKE_USER', '') }}",
+                "password": "{{ env_var('DBT_ENV_SECRET_SNOWFLAKE_PASSWORD', '') }}",
+                "role": "{{ env_var('DBT_SNOWFLAKE_ROLE', '') }}",
+                "database": "{{ env_var('DBT_SNOWFLAKE_DATABASE', '') }}",
+                "warehouse": "{{ env_var('DBT_SNOWFLAKE_WAREHOUSE', '') }}",
+                "schema": "{{ env_var('DBT_SNOWFLAKE_SCHEMA', 'analytics') }}",
+                "threads": 4,
+            }
+        return yaml.safe_dump({project_name: {"target": "dev", "outputs": {"dev": output}}}, sort_keys=False)
+
+    @classmethod
+    def _verify_offline_dialect(cls, warehouse: str, project_name: str, tmp_path: Path) -> DbtCommandResult:
+        """Validates a cloud dialect without its adapter/credentials: dbt CLI health + profile structure."""
+        reasons: List[str] = []
+        if not cls.adapter_installed(warehouse):
+            reasons.append(f"dbt-{warehouse} adapter not installed")
+        missing = cls.missing_cloud_credentials(warehouse)
+        if missing:
+            reasons.append(f"credential env vars unset: {', '.join(missing)}")
+
+        version = cls(project_dir=tmp_path, profiles_dir=tmp_path).run_command_raw(["--version"])
+        if not version.success:
+            return version
+
+        profile_text = (tmp_path / "profiles.yml").read_text(encoding="utf-8")
+        try:
+            parsed = yaml.safe_load(profile_text)
+            output = parsed[project_name]["outputs"][parsed[project_name]["target"]]
+            if output.get("type") != warehouse:
+                raise ValueError(f"profile type '{output.get('type')}' != '{warehouse}'")
+        except Exception as ex:  # malformed generated profile is a real failure
+            return DbtCommandResult(
+                command=OFFLINE_VERIFY_COMMAND,
+                exit_code=1,
+                stdout="",
+                stderr=f"Generated profiles.yml for '{warehouse}' is invalid: {ex}",
+                success=False,
+                error_summary=f"Generated profiles.yml for '{warehouse}' is invalid: {ex}",
+            )
+
+        message = (
+            f"Verified '{warehouse}' dialect configuration in offline sandbox mode "
+            f"(local DuckDB TDD enabled; install dbt-{warehouse} + credentials for live warehouse debug)."
+        )
+        dbt_version = next(
+            (ln.split(":", 1)[-1].strip() for ln in version.stdout.splitlines() if "installed" in ln.lower()),
+            "",
+        )
+        details = [message, f"Offline because: {'; '.join(reasons)}."]
+        if dbt_version:
+            details.append(f"dbt CLI {dbt_version}")
+        return DbtCommandResult(
+            command=OFFLINE_VERIFY_COMMAND,
+            exit_code=0,
+            stdout="\n".join(details),
+            stderr="",
+            success=True,
+        )
+
+    def run_command_raw(self, args: List[str], timeout_seconds: int = 60) -> DbtCommandResult:
+        """Runs a dbt CLI command without project/profiles flags (e.g. `dbt --version`)."""
+        dbt_exe = shutil.which("dbt") or "dbt"
+        cmd = [dbt_exe, *args]
+        try:
+            import subprocess
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+            stdout = self._strip_ansi(proc.stdout or "")
+            stderr = self._strip_ansi(proc.stderr or "")
+            return DbtCommandResult(
+                command=" ".join(cmd),
+                exit_code=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                success=proc.returncode == 0,
+                error_summary=None if proc.returncode == 0 else (stderr.strip() or stdout.strip()),
+            )
+        except Exception as ex:
+            return DbtCommandResult(
+                command=" ".join(cmd), exit_code=1, stdout="", stderr=str(ex), success=False, error_summary=str(ex)
+            )
+
     @classmethod
     def verify_runtime(cls, warehouse: str = "duckdb", project_name: str = "runtime_verify") -> DbtCommandResult:
-        """Validates adapter connectivity inside an ephemeral OS temp directory destroyed cleanly on exit."""
+        """Validates the runtime inside an ephemeral OS temp directory destroyed cleanly on exit.
+
+        * duckdb: live `dbt debug` against a file-backed sandbox, then verifies the DB lock is released.
+        * bigquery / snowflake: live `dbt debug` when the adapter plugin and credentials are present;
+          otherwise an offline dialect verification (never an error just because the cloud is absent).
+        """
+        warehouse = (warehouse or "duckdb").strip().lower()
+        if warehouse not in SUPPORTED_WAREHOUSES:
+            msg = f"Unsupported warehouse '{warehouse}'. Supported: {', '.join(SUPPORTED_WAREHOUSES)}."
+            return DbtCommandResult(
+                command="verify-runtime", exit_code=2, stdout="", stderr=msg, success=False, error_summary=msg
+            )
+
         with tempfile.TemporaryDirectory(prefix="de_agent_runtime_verify_") as tmp_dir:
             tmp_path = Path(tmp_dir)
             sandbox_db_path = (tmp_path / "sandbox.duckdb").as_posix()
@@ -350,44 +496,14 @@ class DbtAdapter:
                     f"      type: duckdb\n"
                     f"      path: \"{sandbox_db_path}\"\n"
                 )
-            elif warehouse == "bigquery":
-                profile_body = (
-                    f"{project_name}:\n"
-                    f"  target: dev\n"
-                    f"  outputs:\n"
-                    f"    dev:\n"
-                    f"      type: bigquery\n"
-                    f"      method: oauth\n"
-                    f"      project: '{project_name}'\n"
-                    f"      dataset: 'analytics'\n"
-                )
-            elif warehouse == "snowflake":
-                profile_body = (
-                    f"{project_name}:\n"
-                    f"  target: dev\n"
-                    f"  outputs:\n"
-                    f"    dev:\n"
-                    f"      type: snowflake\n"
-                    f"      account: 'test'\n"
-                    f"      user: 'test'\n"
-                    f"      password: 'test'\n"
-                    f"      role: 'test'\n"
-                    f"      database: 'test'\n"
-                    f"      warehouse: 'test'\n"
-                    f"      schema: 'public'\n"
-                )
             else:
-                profile_body = (
-                    f"{project_name}:\n"
-                    f"  target: dev\n"
-                    f"  outputs:\n"
-                    f"    dev:\n"
-                    f"      type: {warehouse}\n"
-                    f"      path: \"{sandbox_db_path}\"\n"
-                )
+                profile_body = cls._cloud_profile(project_name, warehouse)
 
             (tmp_path / "profiles.yml").write_text(profile_body, encoding="utf-8")
             (tmp_path / "models").mkdir(parents=True, exist_ok=True)
+
+            if cls.is_offline_dialect(warehouse):
+                return cls._verify_offline_dialect(warehouse, project_name, tmp_path)
 
             adapter = cls(project_dir=tmp_path, profiles_dir=tmp_path)
             res = adapter.debug()

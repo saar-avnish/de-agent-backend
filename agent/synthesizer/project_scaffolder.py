@@ -74,8 +74,18 @@ class ProjectScaffolder:
         self.workspace_dir = Path(workspace_dir)
         self.yaml_builder = yaml_builder or YamlBuilder()
 
-    def scaffold(self, planner: PlannerContract, clean_stale: bool = True) -> Dict[str, Any]:
-        """Creates directory trees, configuration files, source definitions, model properties, and SQL skeletons."""
+    def scaffold(
+        self,
+        planner: PlannerContract,
+        clean_stale: bool = True,
+        profile_warehouse: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Creates directory trees, configuration files, source definitions, model properties, and SQL skeletons.
+
+        `profile_warehouse` overrides only the adapter written to profiles.yml (e.g. a local DuckDB
+        parsing profile when the cloud adapter plugin is not installed). Generated SQL, sources and
+        the Stage 4 release profile still target `planner.warehouse`.
+        """
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
 
         models_root = self.workspace_dir / "models"
@@ -129,7 +139,7 @@ class ProjectScaffolder:
         sandbox_duckdb_path = (self.workspace_dir.resolve() / "sandbox.duckdb").as_posix()
         profiles_content = Template(PROFILES_TEMPLATE).render(
             project_name=planner.project_name,
-            warehouse=planner.warehouse or "duckdb",
+            warehouse=(profile_warehouse or planner.warehouse or "duckdb").strip().lower(),
             duckdb_path=sandbox_duckdb_path,
         ).strip()
         (self.workspace_dir / "profiles.yml").write_text(profiles_content, encoding="utf-8")

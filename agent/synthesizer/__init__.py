@@ -23,7 +23,7 @@ __all__ = [
     "GitOpsPullRequest",
     "GitOpsReleaseBundle",
     "ReleaseApproval",
-    "IncrementalMergeStrategy",
+     "IncrementalMergeStrategy",
     "MaterializationRouter",
     "MaterializationStrategy",
     "TableStrategy",
