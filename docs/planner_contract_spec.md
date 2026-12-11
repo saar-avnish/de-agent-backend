@@ -1,6 +1,6 @@
 # `planner.json` Contract Specification (Stage 1)
 
-Validated strictly by Pydantic v2 (`backend/contracts/planner_schema.py`).
+Validated strictly by Pydantic v2 (`src/de_agent/contracts/planner_schema.py`).
 
 ---
 

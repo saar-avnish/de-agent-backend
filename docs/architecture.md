@@ -9,8 +9,8 @@
 | Tier | Directory | Responsibilities & Boundaries |
 |---|---|---|
 | **Frontend Console** | `frontend/` | React + TypeScript UI (`PlanStudioPage`, `GateMonitorPage`, `DbtInitModal`, `Navbar`). Pure stateless view layer synced via `frontend/src/services/api.ts` using `import.meta.env.VITE_API_BASE_URL` with `/api` proxy fallback. Zero `localStorage`/`sessionStorage` and zero embedded test presets. |
-| **API Control Plane** | `backend/` | Thin FastAPI REST gateway (`backend/api/routes.py`), Pydantic v2 contract schemas (`backend/contracts/`), 2-Stage Chain of Responsibility (`backend/pipeline/gate_chain.py`), ephemeral dbt CLI Adapter (`backend/dbt_runtime/dbt_adapter.py`), and pluggable server-side storage (`backend/storage/`). |
-| **Domain Engine** | `agent/` | Pure domain engine exposing clean public interfaces via `agent/__init__.py`. Contains graph analyzers (`dag_sorter.py`, `dry_checker.py`, `blast_radius.py`), GoF synthesizers (`materialization_strategy.py`, `yaml_builder.py`, `project_scaffolder.py`), and bounded self-healing (`stage2_repair_agent.py`). Zero dependencies on `fastapi`, `starlette`, `backend.api`, or `backend.storage`. |
+| **API Control Plane** | `src/de_agent/{api,contracts,pipeline,dbt_runtime,security,storage}` | Thin FastAPI REST gateway (`src/de_agent/api/routes.py`), Pydantic v2 contract schemas (`src/de_agent/contracts/`), 2-Stage Chain of Responsibility (`src/de_agent/pipeline/gate_chain.py`), ephemeral dbt CLI Adapter (`src/de_agent/dbt_runtime/dbt_adapter.py`), and pluggable server-side storage (`src/de_agent/storage/`). |
+| **Domain Engine** | `src/de_agent/agent/` | Pure domain engine exposing clean public interfaces via `src/de_agent/agent/__init__.py`. Contains graph analyzers (`dag_sorter.py`, `dry_checker.py`, `blast_radius.py`), GoF synthesizers (`materialization_strategy.py`, `yaml_builder.py`, `project_scaffolder.py`), and bounded self-healing (`stage2_repair_agent.py`). Zero dependencies on `fastapi`, `starlette`, `de_agent.api`, or `de_agent.storage`. |
 
 ---
 

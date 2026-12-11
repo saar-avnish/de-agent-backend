@@ -5,18 +5,105 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "de-agent-backend"
 version = "2.0.0"
-description = "Enterprise Data Engineering Agent Control Plane (backend/) & Pure Domain Engine (agent/) up through Stage 4"
+description = "Data Engineering Agent: FastAPI control plane and pure domain engine (Stages 1-4)"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115.0",
-    "uvicorn>=0.30.0",
-    "pydantic>=2.0.0",
-    "dbt-core>=1.8.0",
-    "dbt-duckdb>=1.8.0",
-    "jinja2>=3.1.0",
-    "pyyaml>=6.0.0",
+    "fastapi>=0.115.0,<1.0",
+    "uvicorn[standard]>=0.30.0,<1.0",
+    "pydantic>=2.0.0,<3.0",
+    "dbt-core>=1.8.0,<2.0",
+    "dbt-duckdb>=1.8.0,<2.0",
+    "jinja2>=3.1.0,<4.0",
+    "pyyaml>=6.0.0,<7.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "httpx>=0.27.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10.0",
+    "types-PyYAML>=6.0.0",
+    "pre-commit>=3.7.0",
+]
+
+[project.scripts]
+de-agent-api = "de_agent.__main__:main"
+
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["backend*", "agent*"]
+where = ["src"]
+include = ["de_agent*"]
+
+[tool.setuptools.package-data]
+de_agent = ["py.typed"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "RUF",      # ruff-specific
+    "TID",      # tidy imports (banned-api below)
+]
+ignore = [
+    "B008",     # FastAPI Depends() in argument defaults is idiomatic
+    "RUF012",   # mutable class attrs on pydantic models are fine
+    "E501",     # line length is owned by ruff format (long strings/comments are allowed)
+    "UP042",    # (str, Enum) -> StrEnum changes str() output of enum members
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011"]
+# fastapi/starlette are banned only inside the pure engine (de_agent/agent/).
+"!src/de_agent/agent/**" = ["TID251"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["de_agent"]
+
+# The pure domain engine must never depend on the web layer.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"fastapi".msg = "de_agent.agent must stay free of the web layer"
+"starlette".msg = "de_agent.agent must stay free of the web layer"
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["de_agent"]
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+no_implicit_optional = true
+check_untyped_defs = true
+disallow_incomplete_defs = true
+
+[[tool.mypy.overrides]]
+module = ["dbt.*"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+filterwarnings = ["ignore::DeprecationWarning:starlette.*"]
+
+[tool.coverage.run]
+source = ["de_agent"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
